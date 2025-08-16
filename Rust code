@@ -1,0 +1,184 @@
+use anyhow::{Context, Result};
+use chrono::Local;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
+fn log_action(message: &str) -> Result<()> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true).write(true);
+    #[cfg(unix)]
+    {
+        // Restrictive permissions: rw-------
+        options.mode(0o600);
+    }
+    let mut file = options.open("logfile.txt")
+        .context("Failed to open logfile.txt")?;
+    let ts = Local::now().format("%Y-%m-%dT%H:%M:%S%z");
+    writeln!(file, "[{}] {}", ts, message)
+        .context("Failed to write to logfile")?;
+    Ok(())
+}
+
+fn read_line_trimmed() -> Result<String> {
+    let stdin = io::stdin();
+    let mut line = String::new();
+    stdin.lock().read_line(&mut line).context("Failed to read input")?;
+    Ok(line.trim().to_string())
+}
+
+fn is_valid_filename(name: &str) -> bool {
+    // Allow only simple file names (no directories), length 1..=255,
+    // characters: alphanum, dot, underscore, hyphen
+    if name.is_empty() || name.len() > 255 { return false; }
+    if name.contains(std::path::MAIN_SEPARATOR) || name.contains('/') || name.contains('\\') { return false; }
+    name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
+fn backup_file(filename: &str) -> Result<PathBuf> {
+    let src = Path::new(filename);
+    if !src.exists() || !src.is_file() {
+        anyhow::bail!("Source file does not exist or is not a file");
+    }
+    // Prefer "<name>.bak", but avoid overwrite by adding timestamp if needed
+    let mut backup_name = format!("{}.bak", filename);
+    let mut backup = PathBuf::from(&backup_name);
+    if backup.exists() {
+        let ts = Local::now().format("%Y%m%d%H%M%S");
+        backup_name = format!("{}.{}.bak", filename, ts);
+        backup = PathBuf::from(&backup_name);
+    }
+    fs::copy(src, &backup).with_context(|| format!("Failed to copy to {:?}", backup))?;
+    log_action(&format!("BACKUP filename='{}' created='{}'", filename, backup_name))?;
+    Ok(backup)
+}
+
+fn restore_file(filename: &str) -> Result<PathBuf> {
+    // Expect "<name>.bak" by default
+    let backup = Path::new(&format!("{}.bak", filename));
+    if !backup.exists() || !backup.is_file() {
+        anyhow::bail!("Backup file not found: {}.bak", filename);
+    }
+    let dest = Path::new(filename);
+    let restored_path = if dest.exists() {
+        // Avoid overwrite
+        let ts = Local::now().format("%Y%m%d%H%M%S");
+        PathBuf::from(format!("{}.restored-{}", filename, ts))
+    } else {
+        PathBuf::from(filename)
+    };
+    fs::copy(backup, &restored_path).with_context(|| format!("Failed to restore to {:?}", restored_path))?;
+    log_action(&format!("RESTORE from='{}.bak' to='{}'", filename, restored_path.display()))?;
+    Ok(restored_path)
+}
+
+fn delete_file(filename: &str) -> Result<()> {
+    let path = Path::new(filename);
+    if !path.exists() || !path.is_file() {
+        anyhow::bail!("File does not exist or is not a file");
+    }
+    fs::remove_file(path).with_context(|| format!("Failed to delete {:?}", path))?;
+    log_action(&format!("DELETE filename='{}' status='deleted'", filename))?;
+    Ok(())
+}
+
+fn print_menu() {
+    println!("Please enter your file name:");
+}
+
+fn main() -> Result<()> {
+    println!("safe_backup (Rust) - Secure CLI");
+    print_menu();
+    let filename = read_line_trimmed()?;
+    if !is_valid_filename(&filename) {
+        println!("Invalid filename. Only letters, numbers, '.', '_' and '-' are allowed. No folders.");
+        log_action(&format!("INPUT_INVALID filename='{}'", filename))?;
+        return Ok(());
+    }
+    println!("Please enter your command (backup, restore, delete):");
+    let cmd = read_line_trimmed()?.to_lowercase();
+
+    match cmd.as_str() {
+        "backup" => {
+            match backup_file(&filename) {
+                Ok(out) => println!("Your backup created: {}", out.display()),
+                Err(e) => {
+                    println!("Backup failed: {}", e);
+                    log_action(&format!("BACKUP_FAIL filename='{}' error='{}'", filename, e))?;
+                }
+            }
+        }
+        "restore" => {
+            match restore_file(&filename) {
+                Ok(out) => println!("Your file restored to: {}", out.display()),
+                Err(e) => {
+                    println!("Restore failed: {}", e);
+                    log_action(&format!("RESTORE_FAIL filename='{}' error='{}'", filename, e))?;
+                }
+            }
+        }
+        "delete" => {
+            println!("Type YES to confirm delete of '{}':", filename);
+            let confirm = read_line_trimmed()?;
+            if confirm == "YES" {
+                match delete_file(&filename) {
+                    Ok(()) => println!("Deleted: {}", filename),
+                    Err(e) => {
+                        println!("Delete failed: {}", e);
+                        log_action(&format!("DELETE_FAIL filename='{}' error='{}'", filename, e))?;
+                    }
+                }
+            } else {
+                println!("Delete cancelled.");
+                log_action(&format!("DELETE_CANCELLED filename='{}'", filename))?;
+            }
+        }
+        _ => {
+            println!("Unknown command. Use: backup, restore, delete.");
+            log_action(&format!("CMD_INVALID filename='{}' cmd='{}'", filename, cmd))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    fn write_temp_file(name: &str, content: &str) {
+        let mut f = File::create(name).unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn test_validate_filename() {
+        assert!(is_valid_filename("a.txt"));
+        assert!(!is_valid_filename("../../etc/passwd"));
+        assert!(!is_valid_filename("bad/name.txt"));
+        assert!(is_valid_filename("ok_file-01.log"));
+    }
+
+    #[test]
+    fn test_backup_and_restore_flow() {
+        let fname = "sample.txt";
+        write_temp_file(fname, "hello");
+        let bak = backup_file(fname).unwrap();
+        assert!(bak.exists());
+        let restored = restore_file(fname).unwrap();
+        assert!(restored.exists());
+        // cleanup
+        let _ = fs::remove_file(fname);
+        let _ = fs::remove_file(bak);
+        let _ = fs::remove_file(restored);
+    }
+
+    #[test]
+    fn test_delete_flow() {
+        let fname = "data.txt";
+        write_temp_file(fname, "bye");
+        delete_file(fname).unwrap();
+        assert!(!Path::new(fname).exists());
+    }
+}
